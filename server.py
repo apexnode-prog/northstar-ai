@@ -763,6 +763,10 @@ def bitcoin_transaction_received(txid):
     raise RuntimeError("No Bitcoin explorer returned transaction data.")
 
 
+class TransactionNotFound(LookupError):
+    """Raised when every Bitcoin explorer reports that a transaction ID does not exist."""
+
+
 def verify_bitcoin_outputs_parallel(txid, threshold_usd=1.80, timeout=5):
     """Fetch live BTC prices and four explorers concurrently; accept the first payable result."""
     price_tasks = (
@@ -792,27 +796,50 @@ def verify_bitcoin_outputs_parallel(txid, threshold_usd=1.80, timeout=5):
         futures[executor.submit(lambda u=url, fn=extract: fn(_fetch_json_ipv4(u, timeout=timeout)))] = "price"
     price = None
     outputs = []
+    explorers_total = len(explorer_tasks)
+    explorers_done = 0
+    not_found = 0
     try:
         for future in as_completed(futures, timeout=timeout):
+            kind = futures[future]
             try:
                 result = future.result()
-            except Exception:
+            except HTTPError as exc:
+                if kind == "explorer":
+                    explorers_done += 1
+                    not_found += exc.code in (400, 404)
                 continue
-            if futures[future] == "price":
+            except Exception:
+                if kind == "explorer":
+                    explorers_done += 1
+                continue
+            if kind == "price":
                 if isinstance(result, (int, float)) and result > 0:
                     price = float(result)
-            elif isinstance(result, (int, float)) and result >= 0:
-                outputs.append(int(result))
+            else:
+                explorers_done += 1
+                if isinstance(result, (int, float)) and result >= 0:
+                    outputs.append(int(result))
             if price:
                 for satoshis in outputs:
                     if satoshis * price / 100_000_000 >= threshold_usd:
                         return satoshis, price
+                # Two explorers agreeing (or all of them answering) is enough to report the real
+                # amount instead of waiting out a slow explorer's timeout.
+                if len(outputs) >= 2 or (outputs and explorers_done >= explorers_total):
+                    return max(outputs), price
+            if not outputs and not_found >= 3:
+                break
     except FuturesTimeoutError:
         pass
     finally:
         for future in futures:
             future.cancel()
         executor.shutdown(wait=False, cancel_futures=True)
+    if price and outputs:
+        return max(outputs), price
+    if not outputs and not_found >= 2:
+        raise TransactionNotFound("No Bitcoin explorer has this transaction yet.")
     raise TimeoutError("Bitcoin price and explorer checks did not confirm the payment within five seconds.")
 
 
@@ -920,16 +947,25 @@ def ai_horde_image(prompt, output_path, seed=None, source_image=None, width=512,
     headers = {
         "apikey": "0000000000",
         "Content-Type": "application/json",
+        "Accept": "application/json",
         "Client-Agent": "Northstar:1.0:northstar@local",
+        # Cloudflare in front of AI Horde rejects urllib's default User-Agent (error 1010).
+        "User-Agent": "Northstar/1.0 (study assistant)",
     }
     width = max(256, min(1024, int(width)))
     height = max(256, min(1024, int(height)))
+    # Anonymous AI Horde requests above 576x576 pixels need pre-paid kudos (HTTP 403), so
+    # scale larger requests down to that budget while keeping the aspect ratio.
+    if width * height > 576 * 576:
+        scale = (576 * 576 / (width * height)) ** 0.5
+        width, height = max(256, int(width * scale) // 64 * 64), max(256, int(height * scale) // 64 * 64)
     steps = max(10, min(30, int(steps)))
     count = max(1, min(4, int(count)))
     allowed_models = {"Deliberate", "stable_diffusion", "ICBINP - I Can't Believe It's Not Photography"}
     selected_model = model if model in allowed_models else "Deliberate"
     params = {"width": width, "height": height, "steps": steps, "n": count,
-              "seed": int(seed or random.randint(1, 999999999))}
+              # AI Horde's API rejects numeric seeds; it must be a string.
+              "seed": str(int(seed or random.randint(1, 999999999)))}
     if source_image:
         # AI Horde supports img2img through a base64 source image in generation params.
         # Downsize large uploads first to keep request bodies and queue latency reasonable.
@@ -1084,6 +1120,19 @@ def describe_image_edit(image_bytes, image_mime, edit_prompt):
     return ""
 
 
+HF_CREDIT_PAUSE = {"until": 0.0}
+
+
+def _hf_available():
+    """Skip Hugging Face for a while after it reports no credits (HTTP 402)."""
+    return bool(HF_TOKEN) and time.time() >= HF_CREDIT_PAUSE["until"]
+
+
+def _note_hf_failure(exc):
+    if "402" in str(exc) or "Payment Required" in str(exc):
+        HF_CREDIT_PAUSE["until"] = time.time() + 1800
+
+
 IMAGE_SOURCE_LOCK = threading.Lock()
 IMAGE_SOURCE_HISTORY = ROOT / "generated_image_sources.json"
 
@@ -1107,25 +1156,27 @@ def _remember_image_source(url):
             seen.append(url)
         IMAGE_SOURCE_HISTORY.write_text(json.dumps(seen[-2000:], ensure_ascii=False) + "\n", encoding="utf-8")
 
-def pollinations_image(prompt, output_path, seed):
-    """Use the authenticated Pollinations API with bounded retries for transient failures."""
-    if not POLLINATIONS_API_KEY:
-        raise ImageProviderError(
-            "Pollinations is not enabled: configure POLLINATIONS_API_KEY from an authorized account.",
-            category="configuration",
-        )
-    encoded = quote(str(prompt), safe="")
-    url = f"https://gen.pollinations.ai/image/{encoded}?width=768&height=768&seed={seed}&model=flux&nologo=true"
-    request = Request(url, headers={
-        "User-Agent": "Mozilla/5.0 Northstar/1.0",
-        "Accept": "image/*",
-        "Authorization": f"Bearer {POLLINATIONS_API_KEY}",
-    })
+def pollinations_image(prompt, output_path, seed, width=768, height=768):
+    """Generate with Pollinations: the keyed API when configured, otherwise the free public endpoint."""
+    encoded = quote(str(prompt)[:1500], safe="")
+    width = max(256, min(1024, int(width)))
+    height = max(256, min(1024, int(height)))
+    headers = {"User-Agent": "Mozilla/5.0 Northstar/1.0", "Accept": "image/*"}
+    if POLLINATIONS_API_KEY:
+        url = f"https://gen.pollinations.ai/image/{encoded}?width={width}&height={height}&seed={seed}&model=flux&nologo=true"
+        headers["Authorization"] = f"Bearer {POLLINATIONS_API_KEY}"
+    else:
+        # The free tier needs no account; it adds a small Pollinations mark in a corner and
+        # only serves images up to 512 px on the longest side, so scale down keeping the ratio.
+        scale = min(1.0, 512 / max(width, height))
+        width, height = max(64, int(width * scale) // 8 * 8), max(64, int(height * scale) // 8 * 8)
+        url = f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&seed={seed}&model=flux&nologo=true"
+    request = Request(url, headers=headers)
     last_error = None
     retried = False
     for attempt in range(3):
         try:
-            with urlopen(request, timeout=12) as response:
+            with urlopen(request, timeout=35) as response:
                 data = response.read(15_000_001)
             if not data or len(data) > 15_000_000:
                 raise ImageProviderError("Pollinations returned an empty or oversized image.", category="invalid_response")
@@ -1148,6 +1199,22 @@ def pollinations_image(prompt, output_path, seed):
                 time.sleep(delay)
                 continue
             if exc.code == 402:
+                try:
+                    detail = exc.read(2000).decode("utf-8", "replace")
+                except Exception:
+                    detail = ""
+                if "FREE_LIMIT" in detail or not POLLINATIONS_API_KEY:
+                    # Free tier: one image every 45 seconds per server IP. Pollinations says how many
+                    # seconds remain; waiting that long is faster and more reliable than AI Horde's queue.
+                    wait = re.search(r"Retry after (\d+)\s*s", detail)
+                    seconds = int(wait.group(1)) if wait else 45
+                    if seconds <= 46 and attempt < 2:
+                        retried = True
+                        time.sleep(seconds + 0.5)
+                        continue
+                    raise ImageProviderError(
+                        "Pollinations' free tier allows one image every 45 seconds and is busy right now.",
+                        402, "rate_limit") from exc
                 raise ImageProviderError("Pollinations requires an authorized account with available credits (HTTP 402).", 402, "payment") from exc
             if exc.code in (401, 403):
                 raise ImageProviderError(f"Pollinations rejected the configured credentials (HTTP {exc.code}).", exc.code, "authentication") from exc
@@ -1697,11 +1764,13 @@ def _load_global_knowledge():
     items = _local_knowledge()
     if SUPABASE_KEY:
         try:
-            rows = _supabase_request("GET", "northstar_knowledge?select=fact_key,corrected_answer,updated_at&limit=500", timeout=1.5) or []
+            # The Supabase table stores corrections as topic/answer columns.
+            rows = _supabase_request("GET", "northstar_knowledge?select=topic,answer,updated_at&limit=500", timeout=1.5) or []
             by_key = {str(item.get("fact_key", "")).lower(): item for item in items if isinstance(item, dict)}
             for row in rows:
-                if isinstance(row, dict) and row.get("fact_key"):
-                    by_key[str(row["fact_key"]).lower()] = row
+                if isinstance(row, dict) and row.get("topic"):
+                    by_key[str(row["topic"]).lower()] = {"fact_key": row["topic"], "corrected_answer": row.get("answer", ""),
+                                                         "updated_at": row.get("updated_at")}
             items = list(by_key.values())
         except Exception:
             pass
@@ -1722,11 +1791,18 @@ def _store_global_correction(statement):
         temporary.replace(KNOWLEDGE_PATH)
         KNOWLEDGE_CACHE.update({"expires": time.monotonic() + 60, "items": list(items)})
     if SUPABASE_KEY:
+        remote = {"topic": record["fact_key"], "answer": record["corrected_answer"], "updated_at": record["updated_at"]}
         try:
-            query = urlencode({"on_conflict": "fact_key"})
-            _supabase_request("POST", f"northstar_knowledge?{query}", [record], prefer="return=representation,resolution=merge-duplicates", timeout=3)
-        except Exception:
-            pass
+            query = urlencode({"on_conflict": "topic"})
+            _supabase_request("POST", f"northstar_knowledge?{query}", [remote], prefer="return=minimal,resolution=merge-duplicates", timeout=3)
+        except HTTPError as exc:
+            # Without a unique constraint on topic, fall back to a plain insert.
+            try:
+                _supabase_request("POST", "northstar_knowledge", [remote], prefer="return=minimal", timeout=3)
+            except Exception as insert_exc:
+                _record_system_error("Supabase northstar_knowledge sync", insert_exc)
+        except Exception as exc:
+            _record_system_error("Supabase northstar_knowledge sync", exc)
     return record
 
 def _matching_global_corrections(query, limit=4):
@@ -2441,7 +2517,7 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
             self._json(200, {"providers": [
                 {"id": "auto", "name": "Automatic", "configured": True, "capabilities": ["fallback routing"]},
                 {"id": "aihorde", "name": "AI Horde", "configured": True, "capabilities": ["text-to-image", "image-to-image", "batch up to 4", "aspect ratios"], "health": "availability confirmed per request"},
-                {"id": "pollinations", "name": "Pollinations", "configured": bool(POLLINATIONS_API_KEY), "capabilities": ["text-to-image"], "health": "availability confirmed per request"},
+                {"id": "pollinations", "name": "Pollinations", "configured": True, "capabilities": ["text-to-image", "free tier without a key"], "health": "availability confirmed per request"},
                 {"id": "huggingface", "name": "Hugging Face", "configured": bool(HF_TOKEN), "capabilities": ["text-to-image", "image-to-image"], "health": "availability confirmed per request"},
             ]})
             return
@@ -2582,7 +2658,7 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                 "code_audit": _live_code_audit(),
                 "service_status": {"openrouter": openrouter_status, "supabase": supabase_status,
                     "huggingface_token_configured": bool(HF_TOKEN),
-                    "pollinations": "configured; live availability checked per request" if POLLINATIONS_API_KEY else "not configured",
+                    "pollinations": "API key configured" if POLLINATIONS_API_KEY else "free public tier (no key)",
                     "ai_horde": "availability checked per request",
                     "live_conversation": {"transport": "browser SpeechRecognition/SpeechSynthesis with /api/chat",
                         "microphone_permission_required": True, "streaming_tts": False}},
@@ -3315,9 +3391,16 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     quote_btc = 2.0 / price
                     self._json(200, {"price_usd": price, "btc_due": quote_btc, "address": BTC_ADDRESS})
                     return
-                received, price = verify_bitcoin_outputs_parallel(txid, threshold_usd=1.80, timeout=5)
+                try:
+                    received, price = verify_bitcoin_outputs_parallel(txid, threshold_usd=1.80, timeout=8)
+                except TransactionNotFound:
+                    self._json(400, {"verified": False, "error": "That transaction ID wasn't found on the Bitcoin network. Check that you copied the whole ID; a brand-new payment can take a few minutes to appear."})
+                    return
+                if received <= 0:
+                    self._json(400, {"verified": False, "error": "This transaction didn't send any Bitcoin to the Northstar payment address. Check that you used the address shown above."})
+                    return
                 if received * price / 100_000_000 < 1.80:
-                    self._json(200, {"verified": False, "error": "This transaction does not show at least $1.80 USD sent to the access address."})
+                    self._json(400, {"verified": False, "error": f"This transaction sent about ${received * price / 100_000_000:.2f} to the Northstar address. At least $1.80 is needed for unlimited access."})
                     return
                 try:
                     insert_redeemed_txid(txid, email)
@@ -3367,6 +3450,9 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     image_bytes = base64.b64decode(re.sub(r"\s+", "", image_value), validate=True)
                 except Exception:
                     image_bytes = b""
+            if not image_value:
+                self._json(400, {"error": "Add an image and describe the edit you want."})
+                return
             try:
                 if not image_bytes:
                     raise ValueError("Image content is missing.")
@@ -3389,7 +3475,7 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                 edit_message = "Here is the edited image."
                 failed_edit_providers = []
                 edit_provider_used = ""
-                if hf_token:
+                if hf_token and _hf_available():
                     try:
                         from huggingface_hub import InferenceClient
                         client = InferenceClient(api_key=hf_token)
@@ -3399,7 +3485,10 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                                 result_image = client.image_to_image(image_bytes, prompt=edit_prompt, model=model_id)
                                 break
                             except Exception as exc:
+                                _note_hf_failure(exc)
                                 _record_system_error(f"POST /api/edit-image {model_id}", exc)
+                                if not _hf_available():
+                                    break
                         if result_image is not None:
                             if isinstance(result_image, (bytes, bytearray)):
                                 result_bytes = bytes(result_image)
@@ -3413,6 +3502,7 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     except Exception as exc:
                         failed_edit_providers.append("Hugging Face")
                         _record_provider_event("image_editing", "Hugging Face", "provider_failed", type(exc).__name__, getattr(getattr(exc, "response", None), "status_code", None))
+                        _note_hf_failure(exc)
                         _record_system_error("POST /api/edit-image Hugging Face", exc)
 
                 if output_path is None:
@@ -3441,7 +3531,8 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                                 edit_message = "The watermark area was cleaned locally; review the result for image details."
                             else:
                                 raise ImageProviderError(
-                                    "Image editing is unavailable. Configure Hugging Face or restore AI Horde access; no text-to-image substitute or unchanged original was returned.",
+                                    "Image editing is busy right now: the free editing queue didn't finish in time, so no edited image was made. "
+                                    "Please try again in a few minutes.",
                                     category="unavailable",
                                 )
 
@@ -3574,11 +3665,13 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                 height = resolution
                 width = max(256, round(resolution * ratio_width / ratio_height / 64) * 64)
             seed = random.randint(1, 999999999)
-            variations = ["cinematic natural light and a low-angle composition", "soft editorial daylight with a close portrait composition", "vivid color blocking and a dynamic wide composition", "documentary photography with warm evening light", "minimalist composition with rich texture and crisp detail", "overcast softbox light with an intimate eye-level view"]
-            prompt += f". Fresh visual variation: {random.choice(variations)}. Unique seed {seed}."
+            # Lighting/composition only: phrases like "portrait" made models swap the subject for a person.
+            variations = ["cinematic natural light", "soft diffused daylight", "vivid, balanced color",
+                          "warm golden-hour light", "crisp detail and rich texture", "clean, even studio light"]
+            prompt += f". {random.choice(variations)}"
             if not prompt:
                 prompt = "colorful educational landscape illustration"
-            if not re.search(r"\b(diagram|cartoon|anime|sketch|drawing)\b", original_prompt, re.I):
+            if style not in style_options and not re.search(r"\b(diagram|cartoon|anime|sketch|drawing|illustration|painting|watercolou?r|logo|3d|render)\b", original_prompt, re.I):
                 prompt += ", photorealistic, realistic photograph, natural lighting, sharp focus, high detail"
 
             hf_token = HF_TOKEN
@@ -3603,7 +3696,26 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
             failed_generation_providers = []
             public_image_fallback_used = False
             horde_model = str(payload.get("model", "Deliberate"))
-            if provider_choice in ("auto", "aihorde"):
+            # Pollinations answers in seconds, so it goes first; AI Horde's free queue can take minutes.
+            if provider_choice in ("auto", "pollinations"):
+                for image_suffix in (".jpg", ".png", ".webp", ".download"):
+                    output_stem.with_suffix(image_suffix).unlink(missing_ok=True)
+                for index in range(requested_count):
+                    stem = output_stem if index == 0 else output_stem.with_name(f"{output_stem.name}-{index + 1}")
+                    try:
+                        generated_results.append(pollinations_image(prompt, stem, seed + index, width=width, height=height))
+                    except Exception as exc:
+                        if not generated_results:
+                            provider_failures.append(str(exc) if isinstance(exc, ImageProviderError) else "Pollinations could not complete the request.")
+                            failed_generation_providers.append("Pollinations")
+                            _record_provider_event("image_generation", "Pollinations", "provider_failed", type(exc).__name__, getattr(exc, "status", getattr(exc, "code", None)))
+                            _record_system_error("POST /api/image Pollinations", exc)
+                        break
+                if generated_results:
+                    output_path, content_type = generated_results[0]
+                    provider_used = "Pollinations"
+
+            if not content_type and provider_choice in ("auto", "aihorde"):
                 for image_suffix in (".jpg", ".png", ".webp", ".download"):
                     output_stem.with_suffix(image_suffix).unlink(missing_ok=True)
                 try:
@@ -3619,24 +3731,7 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     _record_provider_event("image_generation", "AI Horde", "provider_failed", type(exc).__name__, getattr(exc, "code", None))
                     _record_system_error("POST /api/image AI Horde", exc)
 
-            if not content_type and provider_choice in ("auto", "pollinations"):
-                for image_suffix in (".jpg", ".png", ".webp", ".download"):
-                    output_stem.with_suffix(image_suffix).unlink(missing_ok=True)
-                try:
-                    output_path, content_type = pollinations_image(prompt, output_stem, seed)
-                    generated_results = [(output_path, content_type)]
-                    provider_used = "Pollinations"
-                except Exception as exc:
-                    if isinstance(exc, ImageProviderError):
-                        provider_failures.append(str(exc))
-                    else:
-                        provider_failures.append("Pollinations could not complete the request.")
-                    failed_generation_providers.append("Pollinations")
-                    _record_provider_event("image_generation", "Pollinations", "provider_failed", type(exc).__name__, getattr(exc, "status", getattr(exc, "code", None)))
-                    if not (isinstance(exc, ImageProviderError) and exc.category == "configuration"):
-                        _record_system_error("POST /api/image Pollinations", exc)
-
-            if not content_type and provider_choice in ("auto", "huggingface") and hf_token:
+            if not content_type and provider_choice in ("auto", "huggingface") and hf_token and _hf_available():
                 try:
                     from huggingface_hub import InferenceClient
                     client = InferenceClient(api_key=hf_token, timeout=35)
@@ -3657,6 +3752,7 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     provider_failures.append("Hugging Face did not return a valid image.")
                     failed_generation_providers.append("Hugging Face")
                     _record_provider_event("image_generation", "Hugging Face", "provider_failed", type(exc).__name__, getattr(getattr(exc, "response", None), "status_code", None))
+                    _note_hf_failure(exc)
                     _record_system_error("POST /api/image Hugging Face", exc)
 
             if not content_type and provider_choice == "auto":
@@ -3674,8 +3770,8 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                 _record_provider_event("image_generation", "All configured providers", "failure", "No valid image was produced")
                 for image_suffix in (".jpg", ".png", ".webp", ".download"):
                     output_stem.with_suffix(image_suffix).unlink(missing_ok=True)
-                if provider_choice == "pollinations" and not POLLINATIONS_API_KEY:
-                    error = "Pollinations needs an authorized POLLINATIONS_API_KEY with available credits. No image was generated."
+                if provider_choice == "huggingface" and hf_token and not _hf_available():
+                    error = "Hugging Face has no image credits left on this account right now. Choose Automatic, Pollinations, or AI Horde. No image was generated."
                 elif provider_choice == "huggingface" and not hf_token:
                     error = "Hugging Face is not configured. Set HF_TOKEN on the server or use Automatic / AI Horde. No image was generated."
                 else:
