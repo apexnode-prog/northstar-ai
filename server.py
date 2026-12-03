@@ -552,6 +552,63 @@ def normalize_email(value):
 normalize_academic_email = normalize_email
 
 
+USER_SESSION_TTL = 30 * 24 * 60 * 60
+USER_SESSION_SECRET_PATH = ROOT / ".northstar_session_secret"
+
+
+def _load_user_session_secret():
+    """Keep one signing secret so signed-in users stay signed in across restarts."""
+    configured = os.environ.get("NORTHSTAR_SESSION_SECRET", "").strip()
+    if configured:
+        return configured.encode("utf-8")
+    try:
+        existing = USER_SESSION_SECRET_PATH.read_text("utf-8").strip()
+        if len(existing) >= 32:
+            return existing.encode("utf-8")
+    except OSError:
+        pass
+    created = secrets.token_urlsafe(48)
+    try:
+        USER_SESSION_SECRET_PATH.write_text(created + "\n", encoding="utf-8")
+        os.chmod(USER_SESSION_SECRET_PATH, 0o600)
+    except OSError:
+        pass
+    return created.encode("utf-8")
+
+
+USER_SESSION_SECRET = _load_user_session_secret()
+
+
+def issue_user_token(email):
+    """Return a signed token proving this browser completed the email code check."""
+    email = normalize_email(email)
+    if not email:
+        raise ValueError("A valid email is required.")
+    expires = int(time.time()) + USER_SESSION_TTL
+    encoded = base64.urlsafe_b64encode(email.encode("utf-8")).decode("ascii").rstrip("=")
+    body = f"{encoded}.{expires}"
+    signature = hmac.new(USER_SESSION_SECRET, body.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{body}.{signature}"
+
+
+def user_token_email(token):
+    """Return the email a valid, unexpired user token was issued for, else None."""
+    parts = str(token or "").strip().split(".")
+    if len(parts) != 3:
+        return None
+    encoded, expires, signature = parts
+    expected = hmac.new(USER_SESSION_SECRET, f"{encoded}.{expires}".encode("ascii", "replace"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        return None
+    try:
+        if int(expires) < time.time():
+            return None
+        email = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return normalize_email(email)
+
+
 def load_verified_users():
     verified = set()
     for path in (VERIFIED_USERS, VERIFIED_STUDENTS):
@@ -890,8 +947,9 @@ def ai_horde_image(prompt, output_path, seed=None, source_image=None, width=512,
         "prompt": prompt,
         "models": [selected_model],
         "params": params,
-        "nsfw": True,
-        "censor_nsfw": False,
+        # Northstar is a study tool used by students: keep AI Horde's adult-content filter on.
+        "nsfw": False,
+        "censor_nsfw": True,
     }
     if source_image_value:
         body["source_image"] = source_image_value
@@ -998,7 +1056,7 @@ def describe_image_edit(image_bytes, image_mime, edit_prompt):
                 _record_system_error(f"Image edit vision {model_name}", exc)
                 continue
     try:
-        with urlopen("http://127.0.0.1:11434/api/tags", timeout=4) as response:
+        with urlopen(f"{OLLAMA_BASE_URL}/api/tags", timeout=4) as response:
             installed = json.loads(response.read()).get("models", [])
         model_name = next(
             (str(model.get("name", "")) for model in installed
@@ -2125,7 +2183,7 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, ngrok-skip-browser-warning, X-Access-Token, X-Session-Id, X-User-Email")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, ngrok-skip-browser-warning, X-Access-Token, X-Session-Id, X-User-Email, X-User-Token")
         super().end_headers()
 
     def do_OPTIONS(self):
@@ -2318,13 +2376,10 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
         token = self.headers.get("X-Access-Token", "").strip()
         if not token:
             return False
-        if self._is_admin_session(token):
-            return True
-        try:
-            return redeemed_txid_exists(token)
-        except Exception as exc:
-            print(f"Could not check redeemed TXID in Supabase: {exc}")
-            return False
+        # Only Admin sessions unlock by token. Redeemed Bitcoin transaction IDs are
+        # public on the blockchain, so they must never work as access keys; paid
+        # users are unlocked through their signed-in, paid email instead.
+        return self._is_admin_session(token)
 
     def _track_device(self):
         token = self.headers.get("X-Access-Token", "").strip()
@@ -2347,6 +2402,10 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
     def _verified_email(self):
         email = normalize_email(self.headers.get("X-User-Email", ""))
         if not email:
+            return None
+        # The email header alone proves nothing; require the signed token that
+        # /api/auth/verify-code issued after the user entered their emailed code.
+        if user_token_email(self.headers.get("X-User-Token", "")) != email:
             return None
         record = get_user_record(email)
         return email if record and record.get("verified") else None
@@ -2425,7 +2484,7 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                 print(f"Trial status lookup failed: {exc}")
                 self._json(503, {"error": "Account service is temporarily unavailable."})
             return
-        if self.path == "/api/tags":
+        if route == "/api/tags":
             try:
                 self._json(200, {"models": self._ollama_models()})
             except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
@@ -3155,6 +3214,10 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
             if not record or not record.get("verified"):
                 self._json(404, {"found": False, "error": "Acct not found. Sign up"})
                 return
+            if user_token_email(self.headers.get("X-User-Token", "")) != email:
+                self._json(401, {"found": True, "verified": False, "needs_code": True,
+                                 "error": "For your security, confirm it's you: tap Send Code and enter the 6-digit code from your email."})
+                return
             used = max(0, int(record.get("messages_used", 0) or 0))
             self._json(200, {"verified": True, "email": email, "paid": bool(record.get("paid")),
                              "remaining": max(0, FREE_TRIAL_LIMIT - used)})
@@ -3196,7 +3259,8 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                 return
             used = max(0, int(record.get("messages_used", 0) or 0))
             self._json(200, {"verified": True, "email": email, "paid": bool(record.get("paid")),
-                             "remaining": max(0, FREE_TRIAL_LIMIT - used)})
+                             "remaining": max(0, FREE_TRIAL_LIMIT - used),
+                             "user_token": issue_user_token(email)})
             return
 
         if route == "/api/verify-btc":
@@ -3206,7 +3270,8 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
             if txid and not re.fullmatch(r"[0-9a-f]{64}", txid):
                 self._json(400, {"verified": False, "error": "Enter a valid 64-character Bitcoin transaction ID."})
                 return
-            email = normalize_email(payload.get("email") or self.headers.get("X-User-Email", ""))
+            # Link payments only to the email this browser has proven it owns.
+            email = self._verified_email() if txid else None
             try:
                 account = None
                 if txid:
@@ -3994,6 +4059,14 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     if requested_model:
                         print(f"Requested Ollama model {requested_model} is unavailable; using installed model {installed_model}.")
                 payload["model"] = installed_model
+            # Ollama only accepts plain-text message content; image parts were moved
+            # into "images" above, so flatten any remaining text parts.
+            for message in messages:
+                if isinstance(message.get("content"), list):
+                    message["content"] = " ".join(
+                        str(part.get("text", "")) for part in message["content"] if isinstance(part, dict)
+                    ).strip()
+            payload["messages"] = messages
             payload["stream"] = stream_requested
             payload["keep_alive"] = "24h"
             payload["options"] = {

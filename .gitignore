@@ -16,3 +16,5 @@ paid_users.json
 generated_image_sources.json
 northstar_knowledge.json
 leaderboard_stats.json
+.northstar_session_secret
+admin_audit.log
