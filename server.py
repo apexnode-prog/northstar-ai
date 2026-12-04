@@ -1049,7 +1049,7 @@ def describe_image_edit(image_bytes, image_mime, edit_prompt):
         "Preserve subject identity, pose, framing, clothing, lighting, and background unless the user requests a change. "
         "If the user asks to remove a watermark, locate it precisely. Do not invent additional changes.\nEdit instruction: " + str(edit_prompt)
     )
-    if OPENROUTER_API_KEY:
+    if _openrouter_available():
         for model_name in ("openrouter/free", "google/gemma-3-27b-it:free"):
             request = Request(
                 "https://openrouter.ai/api/v1/chat/completions",
@@ -1085,7 +1085,10 @@ def describe_image_edit(image_bytes, image_mime, edit_prompt):
                         pass
                     return raw
             except HTTPError as exc:
+                _note_openrouter_failure(exc)
                 _record_system_error(f"Image edit vision {model_name}", exc)
+                if not _openrouter_available():
+                    break
                 if exc.code == 429:
                     time.sleep(1)
             except Exception as exc:
@@ -1714,7 +1717,22 @@ def _wikipedia_search(query):
 IP_LOCATION_CACHE = {}
 IP_LOCATION_LOCK = threading.Lock()
 
+OPENROUTER_AUTH_PAUSE = {"until": 0.0}
+
+
+def _openrouter_available():
+    """False for an hour after OpenRouter rejects the API key (expired or revoked)."""
+    return bool(OPENROUTER_API_KEY) and time.time() >= OPENROUTER_AUTH_PAUSE["until"]
+
+
+def _note_openrouter_failure(exc):
+    if getattr(exc, "code", None) in (401, 403):
+        OPENROUTER_AUTH_PAUSE["until"] = time.time() + 3600
+
+
 def discover_openrouter_free_models(timeout=2.0):
+    if not _openrouter_available():
+        return []
     now = time.monotonic()
     with OPENROUTER_MODELS_LOCK:
         if OPENROUTER_MODELS_CACHE["expires"] > now:
@@ -1775,7 +1793,7 @@ def _load_global_knowledge():
         except Exception:
             pass
     with KNOWLEDGE_LOCK:
-        KNOWLEDGE_CACHE.update({"expires": now + 60, "items": list(items)})
+        KNOWLEDGE_CACHE.update({"expires": now + 300, "items": list(items)})
     return items
 
 def _store_global_correction(statement):
@@ -2050,6 +2068,38 @@ def fallback_search_answer(query):
     if lines:
         return "Here is the most relevant information I could verify from live sources:\n" + "\n".join(lines)
     return "No relevant live result came back for that yet. Try adding a location, date, or more specific detail, and I can focus the search."
+
+
+LOCAL_SYSTEM_PROMPT = (
+    "You are a helpful, accurate study assistant. Answer clearly and to the point, adapt length to the "
+    "question, use the live facts and search results below when relevant, and say plainly when you are unsure."
+)
+
+
+def compact_messages_for_local(messages, system_limit=2800, history=4, history_chars=800):
+    """Shrink the prompt for the small local model, which reads only ~200 tokens/s on CPU.
+
+    Keeps the system prompt (with the first, most relevant search results), the latest
+    message in full, and a short window of recent history.
+    """
+    system = [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
+    others = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
+    compact = []
+    if system:
+        text = "\n\n".join(str(m.get("content") or "") for m in system)
+        # The full instructions are ~450 tokens, which costs seconds on a CPU-only model.
+        text = text.replace(NORTHSTAR_SYSTEM_PROMPT, LOCAL_SYSTEM_PROMPT, 1)
+        if len(text) > system_limit:
+            text = text[:system_limit].rsplit("\n", 1)[0] + "\n[Further search results omitted for speed.]"
+        compact.append({"role": "system", "content": text})
+    recent = others[-(history + 1):]
+    for index, message in enumerate(recent):
+        item = dict(message)
+        content = item.get("content")
+        if index < len(recent) - 1 and isinstance(content, str) and len(content) > history_chars:
+            item["content"] = content[:history_chars] + " …"
+        compact.append(item)
+    return compact
 
 
 class ThinkTagStreamFilter:
@@ -2878,7 +2928,7 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                 model_name = self._resolve_ollama_model(names, requested_model) or names[0]
 
             local_messages = []
-            for message in messages:
+            for message in compact_messages_for_local(messages):
                 if not isinstance(message, dict):
                     continue
                 content = message.get("content", "")
@@ -2888,24 +2938,60 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                 if message.get("images"):
                     local_message["images"] = message["images"]
                 local_messages.append(local_message)
+            voice = bool(getattr(self, "_chat_voice", False))
+            stream = bool(getattr(self, "_chat_stream", True))
             body = json.dumps({
                 "model": model_name,
                 "messages": local_messages,
-                "stream": False,
+                "stream": stream,
                 "keep_alive": "24h",
-                "options": {"num_ctx": 8192, "num_predict": 2048, "temperature": 0.7},
+                # Live calls get short spoken answers, which a small local model finishes quickly.
+                "options": {"num_ctx": 8192, "num_predict": 220 if voice else 1200, "temperature": 0.7},
             }).encode("utf-8")
-            result = self._ollama_complete(body, model_name)
-            answer = str(result.get("message", {}).get("content", result.get("response", ""))).strip()
-            if not answer:
-                raise OllamaProviderError(f"Ollama model {model_name} returned an empty response.")
-            emit_assistant_response(answer)
-            return True
+            if not stream:
+                result = self._ollama_complete(body, model_name)
+                answer = str(result.get("message", {}).get("content", result.get("response", ""))).strip()
+                if not answer:
+                    raise OllamaProviderError(f"Ollama model {model_name} returned an empty response.")
+                emit_assistant_response(answer)
+                return True
+            # Relay each token as Ollama produces it, so the first words appear within a
+            # second instead of after the whole answer has been generated.
+            upstream = self._ollama_chat_request(body, model_name)
         except Exception as exc:
             self._ollama_fallback_error = str(exc)
             _record_system_error("POST /api/chat local Ollama fallback", exc)
             print(f"Local Ollama fallback unavailable: {exc}")
             return False
+        wrote = False
+        cleaner = {"at_start": True, "pending_marker": "", "pending_role": ""}
+        try:
+            self._set_response_timeout(upstream, OLLAMA_RESPONSE_TIMEOUT)
+            while True:
+                chunk = upstream.readline()
+                if not chunk:
+                    break
+                line = clean_ollama_stream_line(chunk, cleaner)
+                if line:
+                    self.wfile.write(line)
+                    self.wfile.flush()
+                    wrote = True
+        except (BrokenPipeError, ConnectionResetError):
+            return True
+        except Exception as exc:
+            self._ollama_fallback_error = str(exc)
+            _record_system_error("POST /api/chat local Ollama stream", exc)
+            if not wrote:
+                return False
+            emit_assistant_response("\n\n[The answer was cut off because the local model stopped responding. Please retry.]")
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+        if not wrote:
+            return False
+        return True
 
     def do_POST(self):
         self._northstar_response_started = False
@@ -3563,8 +3649,8 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
             if len(source_prompt) > 4000:
                 self._json(400, {"error": "Image prompts must be 4,000 characters or fewer."})
                 return
-            if not OPENROUTER_API_KEY:
-                self._json(503, {"error": "AI prompt enhancement is unavailable because OpenRouter is not configured."})
+            if not _openrouter_available():
+                self._json(503, {"error": "Prompt refining is unavailable right now. Your original prompt is unchanged."})
                 return
             instruction = (
                 "Improve this image-generation prompt for clarity and visual specificity. Preserve the requested subject, "
@@ -3597,6 +3683,9 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                         break
                 except Exception as exc:
                     last_error = exc
+                    _note_openrouter_failure(exc)
+                    if not _openrouter_available():
+                        break
             if not improved:
                 if last_error:
                     _record_system_error("POST /api/image/enhance OpenRouter", last_error)
@@ -3835,6 +3924,8 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                 self._json(400, {"error": "Each message must be an object."})
                 return
             stream_requested = bool(payload.get("stream", True))
+            self._chat_stream = stream_requested
+            self._chat_voice = bool(payload.get("voice"))
             self._northstar_streaming = True
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
@@ -3915,6 +4006,12 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     "assumptions, edge cases, and alternatives, then present a polished answer with the "
                     "necessary explanation and steps. Do not reveal hidden chain-of-thought."
                 )
+            if self._chat_voice:
+                dated_system_prompt += (
+                    " This is a live spoken conversation: reply in one to three short, natural sentences "
+                    "that sound good read aloud. No lists, headings, tables, code, emoji, or markdown "
+                    "unless the user asks for them."
+                )
             if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
                 messages[0]["content"] = dated_system_prompt + "\n\n" + str(messages[0].get("content", ""))
             else:
@@ -3925,7 +4022,11 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     query = str(payload.get("search_query", "")).strip()
                 query = query[:1200]
                 try:
+                    self.wfile.write(b'{"status":"searching"}\n')
+                    self.wfile.flush()
                     research = web_search(query, visitor_context) if query else {"results": [], "pages": [], "weather": None}
+                    self.wfile.write(b'{"status":"thinking"}\n')
+                    self.wfile.flush()
                     context_parts = [
                         f"Current date: {current_date}. Live web research was gathered for the latest user message. "
                         "Use these sources for current facts, identify source dates where available, distinguish "
@@ -3991,7 +4092,7 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     message["images"] = normalized
                     has_images = True
 
-            if OPENROUTER_API_KEY:
+            if _openrouter_available():
                 preferred_models = DEEP_REASONING_MODELS if deep_reasoning else FAST_STUDY_MODELS
                 remaining_models = FAST_STUDY_MODELS if deep_reasoning else DEEP_REASONING_MODELS
                 models = list(dict.fromkeys(preferred_models + remaining_models + discover_openrouter_free_models()))
@@ -4010,7 +4111,11 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
 
                 upstream = None
                 last_retryable_error = None
+                # Don't let a run of failing models hold up the answer; fall back after ~12 s.
+                openrouter_deadline = time.monotonic() + 12
                 for model_name in models:
+                    if time.monotonic() >= openrouter_deadline:
+                        break
                     openrouter_body = json.dumps({
                         "model": model_name,
                         "messages": openrouter_messages,
@@ -4029,10 +4134,11 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                         method="POST",
                     )
                     try:
-                        upstream = urlopen(request, timeout=8)
+                        upstream = urlopen(request, timeout=max(1.0, min(8.0, openrouter_deadline - time.monotonic())))
                         break
                     except HTTPError as exc:
                         last_retryable_error = exc
+                        _note_openrouter_failure(exc)
                         if exc.code in (400, 404, 429, 500, 502, 503):
                             if exc.code == 429 and model_name != models[-1]:
                                 time.sleep(1)
@@ -4162,12 +4268,12 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     message["content"] = " ".join(
                         str(part.get("text", "")) for part in message["content"] if isinstance(part, dict)
                     ).strip()
-            payload["messages"] = messages
+            payload["messages"] = compact_messages_for_local(messages)
             payload["stream"] = stream_requested
             payload["keep_alive"] = "24h"
             payload["options"] = {
                 "num_ctx": 8192,
-                "num_predict": 2048,
+                "num_predict": 220 if self._chat_voice else 1200,
                 "temperature": 0.7,
             }
             body = json.dumps(payload).encode("utf-8")
