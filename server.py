@@ -2409,6 +2409,203 @@ def _live_code_audit():
         result["javascript"] = {"ok": False, "details": str(exc)}
     return result
 
+ADMIN_KEY_SETTINGS = {
+    "OPENROUTER_API_KEY": "OpenRouter",
+    "HF_TOKEN": "Hugging Face",
+    "POLLINATIONS_API_KEY": "Pollinations",
+}
+
+
+def check_openrouter_key(key=None, timeout=4):
+    """Return 'valid', 'rejected' (expired/revoked/wrong) or 'unreachable' for an OpenRouter key."""
+    key = (key if key is not None else OPENROUTER_API_KEY).strip()
+    if not key:
+        return "missing"
+    try:
+        request = Request("https://openrouter.ai/api/v1/key", headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+        with urlopen(request, timeout=timeout) as response:
+            return "valid" if response.status == 200 else "unreachable"
+    except HTTPError as exc:
+        return "rejected" if exc.code in (401, 403) else "unreachable"
+    except Exception:
+        return "unreachable"
+
+
+def check_hf_token(token=None, timeout=4):
+    token = (token if token is not None else HF_TOKEN).strip()
+    if not token:
+        return "missing"
+    try:
+        request = Request("https://huggingface.co/api/whoami-v2", headers={"Authorization": f"Bearer {token}"})
+        with urlopen(request, timeout=timeout) as response:
+            return "valid" if response.status == 200 else "unreachable"
+    except HTTPError as exc:
+        return "rejected" if exc.code in (401, 403) else "unreachable"
+    except Exception:
+        return "unreachable"
+
+
+def write_env_setting(name, value):
+    """Set NAME=value in .env (replacing an existing line), keeping the file private."""
+    env_path = ROOT / ".env"
+    try:
+        lines = env_path.read_text("utf-8").splitlines()
+    except OSError:
+        lines = []
+    output, replaced = [], False
+    for line in lines:
+        entry = line.strip()
+        bare = entry[7:].strip() if entry.startswith("export ") else entry
+        if bare.split("=", 1)[0].strip() == name:
+            if not replaced:
+                output.append(f"{name}={value}")
+                replaced = True
+            continue
+        output.append(line)
+    if not replaced:
+        output.append(f"{name}={value}")
+    temporary = ROOT / f".env.{secrets.token_hex(6)}.tmp"
+    temporary.write_text("\n".join(output) + "\n", encoding="utf-8")
+    try:
+        os.chmod(temporary, 0o600)
+    except OSError:
+        pass
+    temporary.replace(env_path)
+
+
+def explain_error(entry):
+    """Plain-language cause and fix for a recorded error. kind: key, credits, rate_limit, transient or code."""
+    source = str(entry.get("source", ""))
+    message = str(entry.get("message", ""))
+    text = f"{source} {message}"
+    lowered = text.lower()
+    status = re.search(r"\b(40[0-9]|41[0-9]|429|5\d\d)\b", text)
+    status = status.group(1) if status else ""
+    if "openrouter" in lowered and status in ("401", "403"):
+        return {"kind": "key", "setting": "OPENROUTER_API_KEY",
+                "explanation": "OpenRouter rejected the API key (expired, revoked or mistyped), so chat falls back to the slower free/local models.",
+                "how_to_fix": "Create a new key at https://openrouter.ai/keys, then paste it in the admin chat as: openrouter key sk-or-v1-… (or use Admin → Provider keys)."}
+    if ("hugging face" in lowered or "huggingface" in lowered) and status in ("401", "403"):
+        return {"kind": "key", "setting": "HF_TOKEN",
+                "explanation": "Hugging Face rejected the access token.",
+                "how_to_fix": "Create a token at https://huggingface.co/settings/tokens and paste it in the admin chat as: huggingface token hf_…"}
+    if status == "402" or "payment required" in lowered or "credits" in lowered:
+        return {"kind": "credits",
+                "explanation": "The provider has no credits left on this account, so the server skips it and uses the next provider.",
+                "how_to_fix": "Add credits on the provider's website (Hugging Face: https://huggingface.co/settings/billing), or ignore it: other providers keep working."}
+    if status == "429" or "free_limit" in lowered or "rate limit" in lowered:
+        return {"kind": "rate_limit",
+                "explanation": "A provider's rate limit was hit; the server waits or uses another provider automatically.",
+                "how_to_fix": "No action needed unless it happens constantly; a paid key for that provider removes the limit."}
+    if any(word in lowered for word in ("timed out", "timeout", "temporarily", "connection reset", "unreachable", "502", "503", "504", "urlopen error", "name or service")):
+        return {"kind": "transient",
+                "explanation": "A network or provider hiccup; the request was retried or handed to another provider.",
+                "how_to_fix": "No action needed if it does not repeat. Clear the error log and watch whether it comes back."}
+    if "smtp" in lowered or "admin-code" in lowered or "send-code" in lowered:
+        return {"kind": "key", "setting": "SMTP_APP_PASSWORD",
+                "explanation": "Sending email failed, so sign-in codes and alerts cannot be delivered.",
+                "how_to_fix": "Check SMTP_EMAIL and SMTP_APP_PASSWORD (a Gmail app password) in the .env file, then restart the server."}
+    return {"kind": "code",
+            "explanation": "An unexpected error inside Northstar.",
+            "how_to_fix": "Ask the admin chat to fix it (for example: fix the errors); it will propose a code change for you to review."}
+
+
+ADMIN_CODE_STOPWORDS = {"this", "that", "with", "from", "into", "please", "make", "should", "would", "could", "error",
+                        "errors", "fix", "the", "and", "for", "when", "where", "what", "there", "their", "them", "your",
+                        "have", "just", "also", "like", "post", "http", "unknown", "message", "details"}
+
+
+def admin_code_context(instruction, sources, budget=10500):
+    """Excerpts of server.py/index.html most related to the instruction, within a small character budget.
+
+    Words that appear rarely in the code (function names, element ids, error text) point at the relevant
+    place most precisely, so excerpts are taken in order of rarity across both files.
+    """
+    terms = []
+    for term in re.findall(r"[A-Za-z_#.-][A-Za-z0-9_#.-]{3,}", instruction):
+        term = term.strip(".-")
+        if len(term) >= 4 and term.lower() not in ADMIN_CODE_STOPWORDS and term not in terms:
+            terms.append(term)
+    counted = []
+    for term in terms[:40]:
+        total = sum(text.lower().count(term.lower()) for text in sources.values())
+        if total:
+            counted.append((total, term))
+    counted.sort()
+    chosen = {name: [] for name in sources}
+    used = 0
+    for _total, term in counted[:14]:
+        for name, text in sources.items():
+            for match in list(re.finditer(re.escape(term), text, re.I))[:2]:
+                start, end = max(0, match.start() - 600), min(len(text), match.end() + 600)
+                if name == "server.py":
+                    start = text.rfind("\n", 0, start) + 1
+                    newline = text.find("\n", end)
+                    end = len(text) if newline < 0 else newline
+                if any(start >= a and end <= b for a, b in chosen[name]):
+                    continue
+                if used + (end - start) > budget:
+                    continue
+                chosen[name].append((start, end))
+                used += end - start
+        if used >= budget * 0.95:
+            break
+    excerpts = []
+    for name, ranges in chosen.items():
+        merged = []
+        for start, end in sorted(ranges):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        excerpts.extend((name, sources[name][start:end]) for start, end in merged)
+    return excerpts
+
+
+def generate_admin_code_edits(instruction, sources):
+    """Ask an available model for exact find/replace edits. Returns (summary, edits, error)."""
+    excerpts = admin_code_context(instruction, sources)
+    if not excerpts:
+        return "", [], "No related code was found for that instruction. Name the feature, button, route or error message to change."
+    system = ("You fix and improve the Northstar web app (server.py: Python HTTP server; index.html: one-page app). "
+              "Return ONLY JSON: {\"summary\": \"what you changed and why\", \"edits\": [{\"file\": \"server.py or index.html\", "
+              "\"find\": \"text copied exactly from an excerpt\", \"replace\": \"new text\"}]}. Each find must be copied "
+              "character-for-character from one excerpt and be long enough to be unique. Keep edits minimal; never touch "
+              "authentication, payments or secrets unless told to. If the problem is configuration (for example an expired "
+              "API key) rather than code, return no edits and explain the fix in summary.")
+    body = "Admin instruction:\n" + instruction[:1500] + "\n\n" + "\n\n".join(
+        f"--- excerpt from {name} ---\n{piece}" for name, piece in excerpts)
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": body}]
+    raw = None
+    if _openrouter_available():
+        for model_name in list(dict.fromkeys(FAST_STUDY_MODELS + discover_openrouter_free_models()))[:6]:
+            request = Request("https://openrouter.ai/api/v1/chat/completions", data=json.dumps({
+                "model": model_name, "stream": False, "temperature": 0.1, "messages": messages,
+            }).encode("utf-8"), headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"}, method="POST")
+            try:
+                with urlopen(request, timeout=45) as response:
+                    raw = (json.loads(response.read()).get("choices") or [{}])[0].get("message", {}).get("content", "")
+                if raw:
+                    break
+            except Exception as exc:
+                _note_openrouter_failure(exc)
+                if not _openrouter_available():
+                    break
+    if not raw:
+        raw = pollinations_text_answer(messages, timeout=90, max_wait=46)
+    if not raw:
+        return "", [], ("No AI model is available to write code right now: the OpenRouter key is not working and the free "
+                        "backup model is busy. Paste a new OpenRouter key (openrouter key sk-or-v1-…) or try again in a minute.")
+    text = re.sub(r"^```(?:json)?|```$", "", str(raw).strip(), flags=re.M).strip()
+    match = re.search(r"\{[\s\S]*\}", text)
+    try:
+        data = json.loads(match.group(0) if match else text)
+    except (json.JSONDecodeError, TypeError):
+        return "", [], "The AI's answer was not in the expected format. Try again, or describe the change more specifically."
+    summary = str(data.get("summary", "")).strip()[:1500]
+    edits = [edit for edit in (data.get("edits") or []) if isinstance(edit, dict)]
+    return summary, edits, ""
+
 class NorthstarHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ROOT), **kwargs)
@@ -2817,14 +3014,12 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
             except Exception:
                 supabase_status = "configured but unreachable"
         if OPENROUTER_API_KEY:
-            try:
-                req = Request("https://openrouter.ai/api/v1/models", headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}"})
-                with urlopen(req, timeout=1.5) as response:
-                    openrouter_status = f"HTTP {response.status}"
-            except HTTPError as exc:
-                openrouter_status = f"HTTP {exc.code}"
-            except Exception:
-                openrouter_status = "configured but unreachable"
+            # /models answers even with a dead key, so check the key itself.
+            openrouter_status = {
+                "valid": "key valid",
+                "rejected": "KEY REJECTED (expired or revoked) - paste a new key: openrouter key sk-or-v1-...",
+                "unreachable": "could not be checked right now",
+            }.get(check_openrouter_key(timeout=2), "unknown")
         now = time.time()
         with ACTIVE_SESSIONS_LOCK:
             devices = [dict(item) for item in ACTIVE_SESSIONS.values() if now - item.get("last_seen_epoch", 0) <= 300]
@@ -2834,6 +3029,10 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
         with ERROR_LOG_LOCK:
             errors = [dict(item) for item in reversed(ERROR_LOG)]
             error_count = len(ERROR_LOG)
+        for item in errors:
+            info = explain_error(item)
+            item["explanation"] = info["explanation"]
+            item["how_to_fix"] = info["how_to_fix"]
         with PROVIDER_METRICS_LOCK:
             provider_metrics = {key: dict(value) for key, value in PROVIDER_METRICS.items()}
             provider_events = [dict(item) for item in reversed(PROVIDER_EVENTS[-40:])]
@@ -2841,11 +3040,13 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
             email_alert_status = dict(EMAIL_ALERT_STATUS)
         return {"error_count": error_count, "errors": errors,
                 "uptime_seconds": max(0, int(time.time() - SERVER_STARTED_AT)),
-                "recent_logs": logs or ["No server.log file is present; runtime output is managed by the process supervisor."],
+                "recent_logs": logs or ["server.log has no entries yet."],
                 "live_stats": {"online_users": online_users, "active_devices": devices, "active_device_count": len(devices)},
                 "code_audit": _live_code_audit(),
                 "service_status": {"openrouter": openrouter_status, "supabase": supabase_status,
                     "huggingface_token_configured": bool(HF_TOKEN),
+                    "huggingface": ("paused: no credits left (HTTP 402); add credits or ignore" if HF_TOKEN and not _hf_available()
+                                    else "token configured" if HF_TOKEN else "not configured"),
                     "pollinations": "API key configured" if POLLINATIONS_API_KEY else "free public tier (no key)",
                     "ai_horde": "availability checked per request",
                     "live_conversation": {"transport": "browser SpeechRecognition/SpeechSynthesis with /api/chat",
@@ -2922,6 +3123,8 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     if check_apply.returncode:
                         raise RuntimeError("The approved patch could not be staged.")
                     replacements = {name: (staged / name).read_text("utf-8") for name in files}
+            elif isinstance(proposal["content"], dict):
+                replacements = {name: proposal["content"][name] for name in files}
             else:
                 replacements = {files[0]: proposal["content"]}
             candidates = dict(sources)
@@ -2940,10 +3143,10 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
                     if apply.returncode:
                         raise RuntimeError("Could not apply the approved code patch.")
                 else:
-                    target = ROOT / files[0]
-                    temp_file = ROOT / f".{files[0]}.{secrets.token_hex(6)}.tmp"
-                    temp_file.write_text(replacements[files[0]], encoding="utf-8")
-                    temp_file.replace(target)
+                    for name in files:
+                        temp_file = ROOT / f".{name}.{secrets.token_hex(6)}.tmp"
+                        temp_file.write_text(replacements[name], encoding="utf-8")
+                        temp_file.replace(ROOT / name)
                 _validate_server_sources()
             except Exception:
                 for name in files:
@@ -2972,77 +3175,136 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
         if not instruction:
             self._json(400, {"applied": False, "error": "Provide a code change instruction."})
             return
-        if not OPENROUTER_API_KEY:
-            self._json(503, {"applied": False, "error": "Code patch generation is unavailable until OpenRouter is configured."})
-            return
+        result = self._propose_code_change(instruction)
+        self._json(200 if result.get("proposal_id") else (422 if result.get("no_changes") else 503), result)
+
+    def _propose_code_change(self, instruction):
+        """Turn an instruction into a validated, reviewable proposal (nothing is written until approved)."""
         sources = {}
         for name in ("server.py", "index.html"):
-            try: sources[name] = (ROOT / name).read_text("utf-8")
-            except OSError:
-                self._json(500, {"applied": False, "error": f"Could not read {name}."})
-                return
-        system = ("Create a minimal unified diff for only server.py and/or index.html. The patch must be safe, "
-                  "preserve existing auth/payment data, and satisfy the exact Admin instruction. Return ONLY JSON "
-                  "with string keys summary and patch. Do not include markdown fences or new files.")
-        prompt = f"Admin instruction:\n{instruction}\n\nCurrent server.py:\n{sources['server.py'][:42000]}\n\nCurrent index.html:\n{sources['index.html'][:42000]}"
-        result = None
-        for model_name in list(dict.fromkeys(FAST_STUDY_MODELS + discover_openrouter_free_models())):
-            request = Request("https://openrouter.ai/api/v1/chat/completions", data=json.dumps({
-                "model": model_name, "stream": False, "temperature": 0.1,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-            }).encode("utf-8"), headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"}, method="POST")
             try:
-                with urlopen(request, timeout=8) as response:
-                    response_data = json.loads(response.read())
-                result = response_data.get("choices", [{}])[0].get("message", {}).get("content", "")
-                if result: break
-            except Exception as exc:
-                _record_system_error("POST /api/admin/self-edit OpenRouter", exc)
-                continue
+                sources[name] = (ROOT / name).read_text("utf-8")
+            except OSError:
+                return {"applied": False, "error": f"Could not read {name}."}
+        summary, edits, error = generate_admin_code_edits(instruction, sources)
+        if error:
+            return {"applied": False, "error": error}
+        if not edits:
+            return {"applied": False, "no_changes": True, "summary": summary,
+                    "error": summary or "No code change was needed or possible for that request."}
+        updated = dict(sources)
+        readable = []
+        for edit in edits[:12]:
+            name = str(edit.get("file", ""))
+            find, replace = str(edit.get("find", "")), str(edit.get("replace", ""))
+            if name not in updated or not find:
+                return {"applied": False, "error": "The proposal named a file other than server.py or index.html; nothing was changed."}
+            if updated[name].count(find) != 1:
+                return {"applied": False, "error": "The proposal did not match the current code exactly, so it was not applied. Try again or describe the change more specifically."}
+            updated[name] = updated[name].replace(find, replace, 1)
+            readable.append(f"{name}: replace\n- " + find.replace("\n", "\n- ") + "\n+ " + replace.replace("\n", "\n+ "))
+        files = [name for name in ("server.py", "index.html") if updated[name] != sources[name]]
+        if not files:
+            return {"applied": False, "no_changes": True, "summary": summary, "error": "The proposal made no actual change."}
         try:
-            payload_out = json.loads(str(result or ""))
-            patch = str(payload_out.get("patch", ""))
-            summary = str(payload_out.get("summary", "Code patch prepared."))[:1000]
-        except (json.JSONDecodeError, AttributeError, TypeError):
-            self._json(502, {"applied": False, "error": "The patch generator did not return a valid JSON diff."})
-            return
-        if not patch.strip():
-            self._json(422, {"applied": False, "error": "The requested instruction produced no code changes."})
-            return
-        headers = re.findall(r"^diff --git a/([^ ]+) b/([^\n]+)$", patch, re.M)
-        if not headers or any(a != b or a not in ("server.py", "index.html") for a, b in headers):
-            self._json(400, {"applied": False, "error": "Patch rejected: it may only modify server.py or index.html."})
-            return
-        path_headers = re.findall(r"^(?:---|\+\+) (.+)$", patch, re.M)
-        allowed_paths = {"a/server.py", "b/server.py", "a/index.html", "b/index.html"}
-        if any(path.split("\t", 1)[0] not in allowed_paths for path in path_headers):
-            self._json(400, {"applied": False, "error": "Patch rejected: every patch section must target server.py or index.html."})
-            return
-        if "GIT binary patch" in patch or "new file mode" in patch or "deleted file mode" in patch or "rename from " in patch or "rename to " in patch:
-            self._json(400, {"applied": False, "error": "Patch rejected: new, deleted, or binary files are not allowed."})
-            return
-        check = subprocess.run(["git", "apply", "--check", "--whitespace=error"], cwd=ROOT, input=patch, text=True, capture_output=True, timeout=8)
-        if check.returncode:
-            self._json(422, {"applied": False, "error": "Patch validation failed against the current source."})
-            return
-        try:
-            with tempfile.TemporaryDirectory(prefix="northstar-self-edit-") as staged_dir:
-                staged_root = Path(staged_dir)
-                for name, content in sources.items():
-                    (staged_root / name).write_text(content, encoding="utf-8")
-                staged_apply = subprocess.run(["git", "apply", "--whitespace=error"], cwd=staged_root, input=patch, text=True, capture_output=True, timeout=8)
-                if staged_apply.returncode:
-                    raise RuntimeError("Patch could not be staged safely.")
-                _validate_source_texts((staged_root / "server.py").read_text("utf-8"), (staged_root / "index.html").read_text("utf-8"), staged_root)
+            _validate_source_texts(updated["server.py"], updated["index.html"], ROOT)
         except Exception as exc:
             _record_system_error("POST /api/admin/self-edit validation", exc)
-            self._json(422, {"applied": False, "error": "The proposed patch failed pre-write validation."})
+            return {"applied": False, "error": "The proposed change failed the Python/HTML/JavaScript checks, so it was discarded."}
+        diff = "".join(
+            f"diff --git a/{name} b/{name}\n" + "".join(difflib.unified_diff(
+                sources[name].splitlines(keepends=True), updated[name].splitlines(keepends=True),
+                fromfile=f"a/{name}", tofile=f"b/{name}"))
+            for name in files)
+        # index.html is stored as a few very long lines, so show each change as before/after text.
+        review = "\n\n".join(readable)
+        proposal_id, sensitive = self._store_admin_proposal(
+            "files", files, {name: updated[name] for name in files}, review, summary or "Code change prepared.", sources)
+        return {"proposal_id": proposal_id, "applied": False, "summary": summary or "Code change prepared.",
+                "files": files, "diff": review[:100000], "unified_diff_chars": len(diff), "sensitive": sensitive, "expires_in": 900,
+                "validation": "Python, HTML, and JavaScript checks passed"}
+
+    def _handle_fix_errors(self, payload):
+        """Explain recent errors, fix configuration ones in place, and propose code changes for the rest."""
+        instruction = str(payload.get("instruction", "")).strip()[:2000]
+        with ERROR_LOG_LOCK:
+            recent = [dict(item) for item in reversed(ERROR_LOG)][:25]
+        unique, seen = [], set()
+        for item in recent:
+            key = (item.get("source"), item.get("message"))
+            if key not in seen:
+                seen.add(key)
+                unique.append(item)
+        lines, needs, code_errors = [], [], []
+        openrouter_state = None
+        for item in unique[:10]:
+            info = explain_error(item)
+            if info.get("setting") == "OPENROUTER_API_KEY":
+                openrouter_state = openrouter_state or check_openrouter_key()
+                if openrouter_state == "valid":
+                    info = {**info, "explanation": "This happened with the old OpenRouter key; the current key works now.",
+                            "how_to_fix": "Nothing to do. You can clear the error log."}
+            lines.append(f"• {item.get('source')}: {item.get('message')}\n  Why: {info['explanation']}\n  Fix: {info['how_to_fix']}")
+            if info["kind"] == "key" and info.get("setting") and not (info.get("setting") == "OPENROUTER_API_KEY" and openrouter_state == "valid"):
+                if info["setting"] not in needs:
+                    needs.append(info["setting"])
+            if info["kind"] == "code":
+                code_errors.append(item)
+        report = ("Recent errors:\n" + "\n".join(lines)) if lines else "There are no recorded errors right now."
+        result = {"report": report, "needs_settings": needs}
+        if code_errors or (instruction and not re.fullmatch(r"(?i)\W*(?:please\s+)?(?:fix|solve|resolve|repair)\s+(?:the\s+|these\s+|this\s+|all\s+)?(?:errors?|issues?|problems?|bugs?)\W*", instruction)):
+            details = "\n".join(f"{item.get('source')}: {item.get('message')}\n{str(item.get('details', ''))[:800]}" for item in code_errors[:3])
+            proposal = self._propose_code_change((instruction or "Fix these errors.") + ("\n\nErrors:\n" + details if details else ""))
+            result["proposal"] = proposal
+        self._json(200, result)
+
+    def _handle_set_key(self, payload):
+        """Save a provider key from the admin panel or chat after checking that it works."""
+        name = str(payload.get("name", "")).strip().upper()
+        value = str(payload.get("value", "")).strip()
+        if name not in ADMIN_KEY_SETTINGS:
+            self._json(400, {"saved": False, "error": "Choose OpenRouter, Hugging Face or Pollinations."})
             return
-        files = [a for a, _ in headers]
-        proposal_id, sensitive = self._store_admin_proposal("patch", files, "", patch, summary, sources)
-        self._json(200, {"proposal_id": proposal_id, "applied": False, "summary": summary,
-                         "files": files, "diff": patch[:100000], "sensitive": sensitive,
-                         "expires_in": 900, "validation": "Python, HTML, and JavaScript checks passed"})
+        if not re.fullmatch(r"[A-Za-z0-9_\-.:]{12,400}", value):
+            self._json(400, {"saved": False, "error": "That does not look like a valid key (no spaces, at least 12 characters)."})
+            return
+        label = ADMIN_KEY_SETTINGS[name]
+        state = check_openrouter_key(value) if name == "OPENROUTER_API_KEY" else check_hf_token(value) if name == "HF_TOKEN" else "unchecked"
+        if state == "rejected":
+            self._json(400, {"saved": False, "error": f"{label} rejected that key, so it was not saved. Copy the whole key and try again."})
+            return
+        try:
+            write_env_setting(name, value)
+        except OSError as exc:
+            _record_system_error("POST /api/admin/set-key", exc)
+            self._json(500, {"saved": False, "error": "The key could not be written to the .env file."})
+            return
+        globals()[name] = value
+        if name == "OPENROUTER_API_KEY":
+            OPENROUTER_AUTH_PAUSE["until"] = 0.0
+            with OPENROUTER_MODELS_LOCK:
+                OPENROUTER_MODELS_CACHE.update({"expires": 0.0, "models": []})
+        elif name == "HF_TOKEN":
+            HF_CREDIT_PAUSE["until"] = 0.0
+        elif name == "POLLINATIONS_API_KEY":
+            POLLINATIONS_TEXT_PAUSE["until"] = 0.0
+        cleared = 0
+        with ERROR_LOG_LOCK:
+            keep = []
+            for item in ERROR_LOG:
+                if explain_error(item).get("setting") == name:
+                    cleared += 1
+                else:
+                    keep.append(item)
+            ERROR_LOG[:] = keep
+            ERROR_SIGNATURES.clear()
+        with ADMIN_AUDIT_LOCK:
+            with ADMIN_AUDIT_PATH.open("a", encoding="utf-8") as audit:
+                audit.write(json.dumps({"timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                        "operation": "set_key", "setting": name, "ending": value[-4:]}) + "\n")
+        checked = {"valid": "and it works", "unreachable": "(could not be checked right now)", "unchecked": ""}.get(state, "")
+        self._json(200, {"saved": True, "name": name, "label": label, "state": state, "cleared_errors": cleared,
+                         "message": f"{label} key ending …{value[-4:]} saved {checked}. It is active now; no restart needed.".replace("  ", " ")})
 
     def _answer_without_openrouter(self, messages, has_images, user_prompt, emit_assistant_response):
         """Answer with the smart cloud model, or from live sources for current facts.
@@ -3384,6 +3646,16 @@ class NorthstarHandler(SimpleHTTPRequestHandler):
             except Exception as exc:
                 _record_system_error(f"POST {route}", exc)
                 self._json(422, {"saved": False, "restored": False, "error": "The file change failed validation or could not be saved."})
+            return
+
+        if route in ("/api/admin/fix-errors", "/api/admin/set-key"):
+            if not self._is_admin_session():
+                self._json(403, {"error": "Admin authentication is required."})
+                return
+            if route == "/api/admin/fix-errors":
+                self._handle_fix_errors(payload)
+            else:
+                self._handle_set_key(payload)
             return
 
         if route in ("/api/admin/self-edit", "/api/admin/apply-edit"):
